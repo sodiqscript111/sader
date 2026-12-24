@@ -7,7 +7,11 @@ monitoring scrapes, and Linux deletes their numbers with them. `sader watch`
 prints a receipt for each one when it dies:
 
 ```
-
+sandbox 627900   gvisor   lived 2.53s
+  memory   peak 211 MB
+  cpu      1.07s
+  slowed   0.00s waiting for memory, 0.01s waiting for cpu
+  ended    exited
 ```
 
 **Status:** early. `sader watch` works on a real kernel with gVisor and with
