@@ -17,6 +17,7 @@ func main() {
 	total := flag.Int("total", 1024, "MiB to allocate and fill")
 	hot := flag.Int("hot", 200, "MiB to keep touching")
 	sweep := flag.Duration("sweep", 0, "if set, touch all memory once per this interval")
+	life := flag.Duration("for", 0, "if set, exit after this long")
 	addr := flag.String("addr", ":8080", "HTTP address for /hot?mib=N; empty disables")
 	flag.Parse()
 
@@ -43,8 +44,9 @@ func main() {
 		go func() { log.Println(http.ListenAndServe(*addr, nil)) }()
 	}
 
-	lastSweep := time.Now()
-	for {
+	started := time.Now()
+	lastSweep := started
+	for *life == 0 || time.Since(started) < *life {
 		touch(buf[:hotBytes.Load()])
 		if *sweep > 0 && time.Since(lastSweep) >= *sweep {
 			touch(buf)

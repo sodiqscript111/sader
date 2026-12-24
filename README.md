@@ -1,41 +1,103 @@
 # sader
 
-A node agent that measures how much memory each container actually touches,
-not only how much it holds, and exports that to Prometheus next to the
-container's request and limit.
+Know what every sandbox used, even after it is gone.
 
-**Status:** early. `pkg/damonfs`, the Way 2 engine and `cmd/damon-probe` pass
-their tests against an in-memory fake kernel. Nothing has run on a real kernel
-yet.
+Sandboxes and containers that live for a few seconds die between two
+monitoring scrapes, and Linux deletes their numbers with them. `sader watch`
+prints a receipt for each one when it dies:
 
-## Two ways to measure
+```
+sandbox 627900   gvisor   lived 2.53s
+  memory   peak 211 MB
+  cpu      1.07s
+  slowed   0.00s waiting for memory, 0.01s waiting for cpu
+  ended    exited
+```
+
+**Status:** early. `sader watch` works on a real kernel with gVisor and with
+plain cgroups. Measuring *touched* memory with DAMON also runs on a real kernel,
+but only as a test tool (`cmd/damon-probe`). There is no dashboard, Prometheus
+export or installer yet.
+
+## Sandbox receipts
+
+Needs Linux with cgroup v2 and root. It does not need DAMON.
+
+```sh
+go build -o bin/sader ./cmd/sader
+sudo ./bin/sader watch -hold          # readable receipts
+sudo ./bin/sader watch -hold -json    # one JSON object per line
+```
+
+| Flag | Meaning |
+|---|---|
+| `-hold` | Delay each sandbox's cgroup removal until its final numbers are read (see below) |
+| `-json` | One JSON object per receipt |
+| `-match` | Regular expression for cgroup names. The default covers `runsc-*`, Docker, containerd, CRI-O and Podman names; only `runsc` has been tested |
+| `-interval` | Time between backup readings: 100ms, or 1s with `-hold` |
+
+**Why `-hold` exists.** gVisor deletes a sandbox's cgroup in the same instant
+its main process dies, so a tool that only watches loses that race when the
+machine is busy. With `-hold`, sader keeps an empty `sader-hold` child cgroup
+inside each running sandbox. Linux then refuses the first delete, sader reads the
+final numbers and removes the child, and gVisor's retry succeeds.
+
+Without `-hold`, sader never touches the sandbox. A receipt that missed the end
+says so: the `note` line, or `"final": false` with `sample_age_ms` in JSON.
+
+Results from `hack/receipttest` (WSL2, kernel 6.18, gVisor release-20261116.0
+with systrap, 8 cores, 10 sandboxes at a time, each filling 20 to 200 MB):
+
+| Test, with `-hold` | Receipts | Final numbers | Correct |
+|---|---|---|---|
+| 100 gVisor sandboxes, 1 to 5s of work | 100 | 100 | 100: peak is the filled memory plus 11 to 14 MB |
+| 100 plain cgroups, 0.05 to 0.5s of work | 100 | 100 | 100: peak equal to the kernel's to the byte, CPU time within 4ms |
+
+sader used 4 to 6% of one core during these runs. Without `-hold`, in shorter
+runs, every sandbox still got a receipt, but only 30 of 40 gVisor ones and 37 of
+40 plain ones were read at the very end.
+
+What to know:
+
+- If sader is killed (`kill -9`) while holding, gVisor retries for a few seconds
+  and then leaves an empty cgroup behind. Starting sader again removes the
+  `sader-hold` child, but not the leftover cgroup. A normal stop cleans up.
+- `-hold` relies on the runtime retrying a busy cgroup. gVisor does. Other
+  runtimes are untested.
+- Peak memory includes gVisor's own memory (11 to 36 MB in our runs) and page cache.
+- Exit codes are not known, only whether something ran out of memory.
+- Waiting times (`slowed`) can be from the last backup reading if the cgroup
+  disappears midway through the final one.
+
+## Two ways to measure touched memory
 
 - **Way 1, by process** (`vaddr`): watch one program's own memory by PID. Works
-  on older kernels (5.15+) and on any program. Used by the script.
+  on older kernels (5.15+) and on any program.
 - **Way 2, by container** (`paddr` + memcg filters): one watcher sees all of the
   server's memory and counts the touched bytes that belong to each container.
-  It works for gVisor and other sandboxes too. Needs a kernel with DAMOS
-  filter-passed stats (around 6.14+, still to be confirmed on a real kernel).
-  Used by the Kubernetes agent, which falls back to Way 1 on older kernels.
+  It works for gVisor too. Needs a kernel with DAMOS filter-passed stats (tested
+  on 6.18). DAMON needs about 10 seconds to settle, so neither way suits
+  sandboxes that live for a few seconds; receipts cover those.
 
 ## Layout
 
 | Path | What it is |
 |---|---|
+| `cmd/sader` | The command line tool: `sader watch` |
+| `pkg/receipt` | Finds sandboxes, follows them, and produces a receipt when each one ends |
 | `pkg/damonfs` | Typed wrapper over `/sys/kernel/mm/damon/admin`: slots, configuration, start/stop/commit, filters (both `core_filters`/`ops_filters` and legacy `filters` layouts), tried regions, stats, feature detection |
 | `pkg/damonfs/damonfstest` | In-memory fake kernel: reacts to writes like the kernel, and models memory ownership per cgroup so filter results can be tested on any OS |
 | `pkg/measure/cgroup` | Way 2 engine: one `paddr` watcher, one stat scheme per container, per-container bytes / hot bytes / 1m-5m-1h working set, optional page-level mode |
 | `pkg/schedule` | Adaptive checking: containers whose numbers stay flat are checked less and less often (10s, 20s, 40s ... up to 5 min); any real change snaps back to 10s. In a simulated 10 minutes with 40 containers (1 busy), this cut file reads 8x |
 | `cmd/damon-probe` | Smoke test for Way 1: detects DAMON, then prints one PID's working set every second |
-| `hack/memhog` | Validation workload: fills N MiB, keeps touching M MiB |
+| `hack/memhog` | Validation workload: fills N MiB, keeps touching M MiB, optionally exits after a set time |
+| `hack/receipttest` | Starts many short-lived sandboxes and checks every receipt |
 | `hack/wsl-damon-kernel.sh` | Builds a WSL2 kernel with DAMON switched on |
 
-Planned, in order: `pkg/discovery` (Nomad and Docker first, then Kubernetes),
-`cmd/sader-agent` (Prometheus export; Nomad system job, then DaemonSet),
-`pkg/measure/process` (Way 1), `cmd/sader` (script), `pkg/window`,
-`cmd/sader-operator` (recommendations), `deploy/`.
+Next: keep receipts and group them by image, so they can answer "your Python
+sandboxes never go above 400 MB, but you give each one 2 GB".
 
-## First real-kernel results
+## Touched memory: first real-kernel results
 
 WSL2, Microsoft kernel 6.18.58.1 built with DAMON (`hack/wsl-damon-kernel.sh`),
 `hack/realtest.sh`. Each memhog fills 1 GiB and keeps touching part of it.
@@ -69,7 +131,7 @@ Learned on the real kernel (the fake kernel now models both):
 
 ## Known limits
 
-- **Only a first real-kernel run so far.** Most tests still use the fake kernel
+- **DAMON: only a first real-kernel run so far.** Most tests still use the fake kernel
   in `damonfstest`, which encodes our reading of the kernel docs plus what the
   real runs above showed.
 - **Way 2 sampling cost.** `Sample` lists every tried region for every
